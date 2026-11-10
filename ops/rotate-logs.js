@@ -93,6 +93,10 @@ function signalNodeByPattern(container, sig, pattern) {
 function main() {
   const base = resolveBase();
 
+  // Without a working docker CLI/socket, SIGHUP and the connectivity restart silently no-op.
+  let dockerOk = true;
+  try { child_process.execSync('docker ps -q', { stdio: 'ignore' }); } catch { dockerOk = false; }
+
   // --- Symlink rotation + SIGHUP (process re-opens the symlink path on signal) ---
   // Only for services whose Node process calls fileDest.reopen() on SIGHUP (pino).
   const symlinkMap = [
@@ -125,6 +129,11 @@ function main() {
   // Ingestor: pino SIGHUP reopen
   signalNodeByPattern('ingestor', 'HUP', 'node .*src/(index|simple-ingestor|ingestor)\.mjs');
   // Ops logs are written by short-lived processes; nothing to signal.
+
+  if (!dockerOk) {
+    console.error('docker CLI/socket unavailable: services were not signalled and keep writing to their previous log files');
+    process.exitCode = 1;
+  }
 }
 
 // Rotate connectivity logs.

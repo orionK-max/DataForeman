@@ -28,6 +28,12 @@ function loadComponents() {
   }
 }
 
+function datedFileIsPastRetention(fileName, cutoff) {
+  const m = /-(\d{4})-(\d{2})-(\d{2})(?:_\d{4})?\.log$/.exec(fileName);
+  if (!m) return false;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime() < cutoff;
+}
+
 export async function runRetentionOnce({ logger, app } = {}) {
   const log = logger || console;
   const base = path.resolve(resolveBaseLogDir());
@@ -87,6 +93,13 @@ export async function runRetentionOnce({ logger, app } = {}) {
         try {
           fs.unlinkSync(full);
           removed++;
+        } catch {}
+      } else if (st.size > 0 && datedFileIsPastRetention(f, cutoff)) {
+        // A process still holds this old dated file open (failed rotation), so mtime never ages out;
+        // truncate in place to bound its size without breaking the writer's file descriptor.
+        try {
+          fs.truncateSync(full, 0);
+          log.warn?.(`log-retention: truncated stale log still being written: ${full}`);
         } catch {}
       }
     }
