@@ -81,6 +81,7 @@ const ChartLoader = ({
   const liveBucketWidthRef = useRef(new Map()); // tag_id -> bucketWidthMs
   const liveSinceTsRef = useRef(null); // cursor for next delta request
   const liveSessionKeyRef = useRef(null); // detects when tag selection / time basis changed
+  const refreshInFlightRef = useRef(false); // skip ticks while a background refresh is running
   
   // Load chart configuration
   useEffect(() => {
@@ -470,8 +471,14 @@ const ChartLoader = ({
       }
       
       // Set up new timer - pass true to indicate background refresh (no loading spinner)
-      refreshTimerRef.current = setInterval(() => {
-        queryDataRef.current?.(true); // Use ref to avoid dependency on queryData
+      refreshTimerRef.current = setInterval(async () => {
+        if (refreshInFlightRef.current) return;
+        refreshInFlightRef.current = true;
+        try {
+          await queryDataRef.current?.(true); // Use ref to avoid dependency on queryData
+        } finally {
+          refreshInFlightRef.current = false;
+        }
       }, effectiveInterval);
       
       return () => {

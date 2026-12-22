@@ -75,6 +75,8 @@ export const ChartComposerProvider = ({ children }) => {
   // set of already-seen points (keyed by "tag_id:ts") that we append to and evict from.
   const liveRawItemsRef = React.useRef(new Map()); // key `${tag_id}:${ts}` -> point
   const liveRawSinceTsRef = React.useRef(null);
+  // Ref (not effect-local): the refresh effect re-runs every tick, so a local flag would be lost.
+  const liveRefreshInFlightRef = React.useRef(false);
 
   // Time mode state
   const [timeMode, setTimeMode] = useState('fixed');
@@ -859,7 +861,7 @@ export const ChartComposerProvider = ({ children }) => {
     }
 
     // Auto-refresh query function
-    const performAutoRefresh = async () => {
+    const runAutoRefresh = async () => {
       if (chartConfig.tagConfigs.length === 0) {
         return;
       }
@@ -1050,6 +1052,18 @@ export const ChartComposerProvider = ({ children }) => {
       } catch (err) {
         console.error('[Auto-Refresh] Query failed:', err);
         // Don't stop auto-refresh on error, just log it
+      }
+    };
+
+    // Skip a tick while the previous one is running; otherwise slow first fetches stack up
+    // before the delta cursor is set and every overlapping request re-queries the full window.
+    const performAutoRefresh = async () => {
+      if (liveRefreshInFlightRef.current) return;
+      liveRefreshInFlightRef.current = true;
+      try {
+        await runAutoRefresh();
+      } finally {
+        liveRefreshInFlightRef.current = false;
       }
     };
 
