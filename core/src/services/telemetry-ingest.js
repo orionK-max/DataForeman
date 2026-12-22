@@ -60,6 +60,10 @@ export const telemetryIngestPlugin = fp(async (app) => {
   let flushing = false;
   const MAX_BATCH = 500; // MVP: modest batch size
   const MAX_AGE_MS = 50; // flush at least every 50ms (reduced for live chart responsiveness)
+  const MAX_ROWS_PER_INSERT = 5000; // 7 params/row; PG allows 65535 params per statement
+  const MAX_BACKLOG = 500_000; // rows kept for retry while TSDB is unavailable; oldest dropped beyond this
+  const RETRY_DELAY_MS = 1000;
+  let retryAfter = 0;
   let lastFlush = Date.now();
   const metrics = {
     totalRows: 0,
@@ -116,19 +120,11 @@ export const telemetryIngestPlugin = fp(async (app) => {
     try { return { v_num: null, v_text: null, v_json: v }; } catch { return { v_num: null, v_text: '[unserializable]', v_json: null }; }
   }
 
-  async function flush() {
-    if (flushing) return;
-    if (!batch.length) {
-      app.log.debug({ batchLength: batch.length }, 'Flush called with empty batch');
-      return;
-    }
-    app.log.debug({ batchLength: batch.length }, 'Flushing batch to TimescaleDB');
-    flushing = true;
-    const rows = batch.splice(0, batch.length);
-    lastFlush = Date.now();
+  // Returns true to continue draining, false when rows were requeued and the flush should stop.
+  async function insertRows(rows) {
     try {
       const t0 = Date.now();
-      
+
       // Deduplicate rows by (connection_id, tag_id, ts) - keep the last occurrence
       const dedupMap = new Map();
       for (const r of rows) {
@@ -136,7 +132,7 @@ export const telemetryIngestPlugin = fp(async (app) => {
         dedupMap.set(key, r); // later values overwrite earlier ones
       }
       const uniqueRows = Array.from(dedupMap.values());
-      
+
       const values = [];
       const params = [];
       let i = 1;
@@ -147,7 +143,7 @@ export const telemetryIngestPlugin = fp(async (app) => {
       const sql = `INSERT INTO tag_values (connection_id, tag_id, ts, quality, v_num, v_text, v_json) VALUES ${values.join(',')} 
                    ON CONFLICT (connection_id, tag_id, ts) DO UPDATE SET 
                    quality = EXCLUDED.quality, v_num = EXCLUDED.v_num, v_text = EXCLUDED.v_text, v_json = EXCLUDED.v_json`;
-      await tsdb.query(sql, params);
+      await (app.tsdb?.ingestQuery || tsdb.query)(sql, params);
       metrics.totalRows += uniqueRows.length;
       metrics.lastFlushCount = uniqueRows.length;
       metrics.lastFlushMs = Date.now() - t0;
@@ -156,8 +152,36 @@ export const telemetryIngestPlugin = fp(async (app) => {
       if (metrics.flushCount % 100 === 0 || metrics.lastFlushMs > 100) {
         app.log.info({ count: uniqueRows.length, ms: metrics.lastFlushMs, totalFlushes: metrics.flushCount, dropped: rows.length - uniqueRows.length }, 'telemetry-ingest flush');
       }
+      return true;
     } catch (err) {
-      app.log.error({ err }, 'telemetry-ingest flush failed');
+      // SQLSTATE class 22 (data exception) / 23 (integrity): retrying the same rows can never succeed.
+      const permanent = typeof err?.code === 'string' && /^(22|23)/.test(err.code);
+      if (permanent) {
+        app.log.error({ err, rows: rows.length }, 'telemetry-ingest flush failed, dropping rows');
+        return true;
+      }
+      batch.unshift(...rows);
+      if (batch.length > MAX_BACKLOG) {
+        const overflow = batch.length - MAX_BACKLOG;
+        batch.splice(0, overflow);
+        app.log.error({ dropped: overflow }, 'telemetry-ingest backlog full, dropped oldest rows');
+      }
+      retryAfter = Date.now() + RETRY_DELAY_MS;
+      app.log.error({ err, requeued: rows.length, backlog: batch.length }, 'telemetry-ingest flush failed, will retry');
+      return false;
+    }
+  }
+
+  async function flush() {
+    if (flushing) return;
+    if (!batch.length || Date.now() < retryAfter) return;
+    flushing = true;
+    lastFlush = Date.now();
+    try {
+      while (batch.length) {
+        const rows = batch.splice(0, MAX_ROWS_PER_INSERT);
+        if (!(await insertRows(rows))) break;
+      }
     } finally {
       flushing = false;
     }
@@ -171,7 +195,7 @@ export const telemetryIngestPlugin = fp(async (app) => {
 
   // periodic safety timer
   const interval = setInterval(maybeFlush, 50);
-  app.addHook('onClose', async () => { clearInterval(interval); try { await flush(); } catch {} });
+  app.addHook('onClose', async () => { clearInterval(interval); retryAfter = 0; try { await flush(); } catch {} });
 
   // Subscribe
   try {

@@ -17,12 +17,26 @@ export const tsdbPlugin = fp(async function (app) {
     statement_timeout: 30000, // 30s timeout for TSDB queries (historical data can be slow)
   });
   
+  // Separate pool so chart/history queries can never starve telemetry inserts.
+  const ingestPool = new Pool({
+    host,
+    port,
+    user,
+    password,
+    database,
+    max: 3,
+    statement_timeout: 30000,
+  });
+
   app.decorate('tsdb', {
     query: (text, params) => pool.query(text, params),
+    ingestQuery: (text, params) => ingestPool.query(text, params),
     pool,
+    ingestPool,
   });
 
   app.addHook('onClose', async () => {
     try { await pool.end(); } catch {}
+    try { await ingestPool.end(); } catch {}
   });
 });
