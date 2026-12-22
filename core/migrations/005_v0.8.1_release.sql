@@ -1,4 +1,4 @@
--- v0.9 release migration
+-- v0.8.1 release migration
 
 -- Lower the default execution-log retention for new flows from 30 to 1 day.
 -- Flow execution logs are written every scan cycle when enabled, so a 30-day default let
