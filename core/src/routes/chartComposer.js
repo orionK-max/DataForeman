@@ -483,11 +483,11 @@ export async function chartComposerRoutes(app) {
                    SELECT DISTINCT ON (bucket, extreme) ts, tag_id, v_num, bucket, extreme
                    FROM (
                      SELECT ts, tag_id, v_num, bucket, 'min' AS extreme,
-                            ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num ASC) AS rk
+                            ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num ASC, ts ASC) AS rk
                      FROM tag_data
                      UNION ALL
                      SELECT ts, tag_id, v_num, bucket, 'max' AS extreme,
-                            ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num DESC) AS rk
+                            ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num DESC, ts ASC) AS rk
                      FROM tag_data
                    ) sub WHERE rk = 1
                    ORDER BY bucket, extreme, ts
@@ -505,13 +505,13 @@ export async function chartComposerRoutes(app) {
                    FROM (
                      SELECT ts, connection_id, tag_id, q, v_num, v_text, v_json, bucket,
                             'min' AS extreme,
-                            ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num ASC NULLS LAST) AS rk
+                            ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num ASC NULLS LAST, ts ASC) AS rk
                      FROM tag_data
                      WHERE v_num IS NOT NULL
                      UNION ALL
                      SELECT ts, connection_id, tag_id, q, v_num, v_text, v_json, bucket,
                             'max' AS extreme,
-                            ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num DESC NULLS LAST) AS rk
+                            ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num DESC NULLS LAST, ts ASC) AS rk
                      FROM tag_data
                      WHERE v_num IS NOT NULL
                    ) sub WHERE rk = 1
