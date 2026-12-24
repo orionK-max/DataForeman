@@ -463,7 +463,7 @@ export async function chartComposerRoutes(app) {
                    ) sub WHERE rk = 1
                    ORDER BY bucket, extreme, ts
                  )
-                 SELECT DISTINCT ts, tag_id, v_num, bucket FROM min_max`
+                 SELECT DISTINCT ts, tag_id, v_num, bucket, extreme FROM min_max`
               : `WITH tag_data AS (
                    SELECT ts, connection_id, tag_id, quality AS q, v_num, v_text, v_json,
                           ${bucketExpr} AS bucket
@@ -488,7 +488,7 @@ export async function chartComposerRoutes(app) {
                    ) sub WHERE rk = 1
                    ORDER BY bucket, extreme, ts
                  )
-                 SELECT DISTINCT ts, connection_id, tag_id, q, v_num, v_text, v_json, bucket FROM min_max`;
+                 SELECT DISTINCT ts, connection_id, tag_id, q, v_num, v_text, v_json, bucket, extreme FROM min_max`;
 
             const { rows } = await db.query(dq, qParams);
             for (const r of rows) {
@@ -496,13 +496,13 @@ export async function chartComposerRoutes(app) {
                 ? {
                     ts: r.ts, conn_id: 'System', tag_id: r.tag_id,
                     v: r.v_num != null ? Number(r.v_num) : null, q: 192, src_ts: null,
-                    bucket_id: `${tag_id}:${r.bucket}`,
+                    bucket_id: `${tag_id}:${r.bucket}:${r.extreme}`,
                   }
                 : {
                     ts: r.ts, conn_id: r.connection_id, tag_id: r.tag_id,
                     v: r.v_json != null ? r.v_json : (r.v_num != null ? Number(r.v_num) : (r.v_text != null ? r.v_text : null)),
                     q: r.q, src_ts: null,
-                    bucket_id: `${tag_id}:${r.bucket}`,
+                    bucket_id: `${tag_id}:${r.bucket}:${r.extreme}`,
                   });
             }
           }
