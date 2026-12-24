@@ -941,7 +941,10 @@ export const ChartComposerProvider = ({ children }) => {
               if (!liveBucketMapRef.current.has(item.tag_id)) {
                 liveBucketMapRef.current.set(item.tag_id, new Map());
               }
-              liveBucketMapRef.current.get(item.tag_id).set(item.bucket_id, item);
+              const tagBuckets = liveBucketMapRef.current.get(item.tag_id);
+              tagBuckets.set(item.bucket_id, item);
+              // Raw points make the "latest value" fallback redundant.
+              if (String(item.bucket_id).split(':')[2] === 'raw') tagBuckets.delete(`${item.tag_id}:last`);
             }
             if (response.bucket_width_ms && typeof response.bucket_width_ms === 'object') {
               for (const [tagId, width] of Object.entries(response.bucket_width_ms)) {
@@ -955,12 +958,20 @@ export const ChartComposerProvider = ({ children }) => {
             // Evict buckets that have aged out of the visible window (rolling/shifted modes).
             // This is a plain arithmetic filter (bucket end <= new "from"), not recomputation.
             const fromMs = effectiveFrom.getTime();
+            const toMs = effectiveTo.getTime();
             const merged = [];
             for (const [tagId, bucketMap] of liveBucketMapRef.current.entries()) {
               const width = liveBucketWidthRef.current.get(tagId);
+              const openIdx = Number.isFinite(width) && width > 0 ? Math.floor(toMs / width) : null;
               for (const [bucketId, point] of bucketMap.entries()) {
+                const parts = String(bucketId).split(':');
+                // Raw points of a bucket that has since closed were replaced by its min/max.
+                if (parts[2] === 'raw' && openIdx !== null && Number(parts[1]) < openIdx) {
+                  bucketMap.delete(bucketId);
+                  continue;
+                }
                 if (Number.isFinite(width) && width > 0) {
-                  const bucketIdx = Number(String(bucketId).split(':')[1]);
+                  const bucketIdx = Number(parts[1]);
                   const bucketEndMs = (bucketIdx + 1) * width;
                   if (bucketEndMs <= fromMs) {
                     bucketMap.delete(bucketId);

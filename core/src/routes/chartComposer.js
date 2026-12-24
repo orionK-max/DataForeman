@@ -409,10 +409,11 @@ export async function chartComposerRoutes(app) {
         // The newest bucket's min/max rows don't include the current value, so the line's right end
         // would jump around as extremes change. Callers append the true latest sample per tag.
         const fetchLatestRows = async (tagIds) => {
+          if (!tagIds.length) return [];
           try {
             const lp = [tagIds, from, to];
             let connFilter = '';
-            if (!useSystemMetricsTable && conn_id) { lp.push(conn_id); connFilter = `AND connection_id = $${lp.length}`; }
+            if (connFilterOn) { lp.push(conn_id); connFilter = `AND connection_id = $${lp.length}`; }
             const lq = useSystemMetricsTable
               ? `SELECT l.ts, l.tag_id, l.v_num
                  FROM unnest($1::int[]) AS t(tag_id)
@@ -444,34 +445,32 @@ export async function chartComposerRoutes(app) {
         // Buckets are anchored to absolute epoch time (not to this request's from/to), so bucket
         // identity (bucket_id) stays stable across ticks even as the window slides in rolling/shifted
         // live mode - this is what lets the client merge deltas by id instead of the chart reshuffling.
-        if (req.query.since_ts) {
-          const deltaStarted = Date.now();
-          const fromMs = new Date(from).getTime();
-          const toMs = new Date(to).getTime();
-          const sinceMs = new Date(req.query.since_ts).getTime();
-          const deltaItems = [];
-          const bucketWidthMsByTag = {};
+        // Closed buckets are compressed to min/max; the bucket containing `to` is returned raw so it
+        // only ever appends. The full (no since_ts) and delta responses share one epoch-anchored grid,
+        // so a Query Data and a live tick over the same window produce identical buckets.
+        const fromMs = new Date(from).getTime();
+        const toMs = new Date(to).getTime();
+        const windowMs = Math.round((toMs - fromMs) / 1000) * 1000 || (toMs - fromMs);
+        const RAW_TAIL_CAP = 2000;
+        const RAW_OVERLAP_MS = 10000; // re-read recent raw rows so late-ingested samples are picked up
+        const connFilterOn = !useSystemMetricsTable && conn_id && conn_id !== 'INTERNAL';
 
-          for (const { tag_id, quota } of quotas) {
-            const bucketsPerTag = Math.max(Math.floor(quota / 2), 1);
-            const bucketWidthMs = (toMs - fromMs) / bucketsPerTag;
-            bucketWidthMsByTag[tag_id] = bucketWidthMs;
-            if (!Number.isFinite(bucketWidthMs) || bucketWidthMs <= 0) continue;
+        // Whole-second widths keep the grid identical when the window differs by a few ms.
+        const bucketWidthFor = (quota) => {
+          const buckets = Math.max(Math.floor(quota / 2) - 1, 1);
+          const rawWidth = windowMs / buckets;
+          const gran = rawWidth >= 1000 ? 1000 : 1;
+          return Math.max(1, Math.ceil(rawWidth / gran) * gran);
+        };
 
-            // Range to re-check: from the start of the bucket containing since_ts (clamped to `from`)
-            // through `to`. On the very first tick of a live session (since_ts <= from) this naturally
-            // spans the whole window, so the same code path serves both the initial fetch and deltas.
-            const openBucketIdx = Math.floor(sinceMs / bucketWidthMs);
-            const rangeStartMs = Math.max(fromMs, openBucketIdx * bucketWidthMs);
-            const rangeStart = new Date(rangeStartMs).toISOString();
-
+        const fetchEnvelope = async (tag_id, bucketWidthMs, startMs, endMs) => {
             const envelopeWhere = [];
             const qParams = [];
             let paramIdx = 1;
-            if (!useSystemMetricsTable && conn_id) { qParams.push(conn_id); envelopeWhere.push(`connection_id = $${paramIdx++}`); }
+            if (connFilterOn) { qParams.push(conn_id); envelopeWhere.push(`connection_id = $${paramIdx++}`); }
             envelopeWhere.push(`tag_id = ${tag_id}`);
-            qParams.push(rangeStart); envelopeWhere.push(`ts >= $${paramIdx++}`);
-            qParams.push(to); envelopeWhere.push(`ts <= $${paramIdx++}`);
+            qParams.push(new Date(startMs).toISOString()); envelopeWhere.push(`ts >= $${paramIdx++}`);
+            qParams.push(new Date(endMs).toISOString()); envelopeWhere.push(`ts < $${paramIdx++}`);
             const bucketExpr = `FLOOR(EXTRACT(EPOCH FROM ts) * 1000 / ${bucketWidthMs})`;
 
             const dq = useSystemMetricsTable
@@ -520,40 +519,75 @@ export async function chartComposerRoutes(app) {
                  )
                  SELECT DISTINCT ts, connection_id, tag_id, q, v_num, v_text, v_json, bucket, extreme FROM min_max`;
 
-            const { rows } = await db.query(dq, qParams);
-            for (const r of rows) {
-              deltaItems.push(useSystemMetricsTable
-                ? {
-                    ts: r.ts, conn_id: 'System', tag_id: r.tag_id,
-                    v: r.v_num != null ? Number(r.v_num) : null, q: 192, src_ts: null,
-                    bucket_id: `${tag_id}:${r.bucket}:${r.extreme}`,
-                  }
-                : {
-                    ts: r.ts, conn_id: r.connection_id, tag_id: r.tag_id,
-                    v: r.v_json != null ? r.v_json : (r.v_num != null ? Number(r.v_num) : (r.v_text != null ? r.v_text : null)),
-                    q: r.q, src_ts: null,
-                    bucket_id: `${tag_id}:${r.bucket}:${r.extreme}`,
-                  });
+            const { rows: envRows } = await db.query(dq, qParams);
+            return envRows;
+        };
+
+        const fetchRawTail = async (tag_id, startMs) => {
+          const rawWhere = [`tag_id = ${tag_id}`];
+          const rawParams = [];
+          if (connFilterOn) { rawParams.push(conn_id); rawWhere.push(`connection_id = $${rawParams.length}`); }
+          rawParams.push(new Date(startMs).toISOString()); rawWhere.push(`ts >= $${rawParams.length}`);
+          rawParams.push(to); rawWhere.push(`ts <= $${rawParams.length}`);
+          const cols = useSystemMetricsTable ? 'ts, tag_id, v_num' : 'ts, connection_id, tag_id, quality AS q, v_num, v_text, v_json';
+          const { rows: rawRows } = await db.query(
+            `SELECT ${cols} FROM ${tableName} WHERE ${rawWhere.join(' AND ')} AND v_num IS NOT NULL ORDER BY ts DESC LIMIT ${RAW_TAIL_CAP}`,
+            rawParams
+          );
+          return rawRows.reverse();
+        };
+
+        const toItem = (r, bucket_id) => (useSystemMetricsTable
+          ? { ts: r.ts, conn_id: 'System', tag_id: r.tag_id, v: r.v_num != null ? Number(r.v_num) : null, q: 192, src_ts: null, bucket_id }
+          : {
+              ts: r.ts, conn_id: r.connection_id, tag_id: r.tag_id,
+              v: r.v_json != null ? r.v_json : (r.v_num != null ? Number(r.v_num) : (r.v_text != null ? r.v_text : null)),
+              q: r.q, src_ts: null, bucket_id,
+            });
+
+        const isDelta = !!req.query.since_ts;
+        const gridStarted = Date.now();
+        const sinceMs = isDelta ? new Date(req.query.since_ts).getTime() : fromMs;
+        const deltaItems = [];
+        const bucketWidthMsByTag = {};
+        const tagsWithRaw = new Set();
+        const envelopeRows = []; // full (non-delta) response only
+        const rawTailRows = [];
+
+        for (const { tag_id, quota } of quotas) {
+          const widthMs = bucketWidthFor(quota);
+          const openIdx = Math.floor(toMs / widthMs);
+          const openStartMs = openIdx * widthMs;
+          bucketWidthMsByTag[tag_id] = widthMs;
+
+          // Buckets that closed since the cursor (clamped to `from`). With since_ts <= from this is the
+          // whole closed window, so the first live tick and a manual query take the same path.
+          const closedStartMs = Math.max(fromMs, Math.floor(sinceMs / widthMs) * widthMs);
+          if (closedStartMs < openStartMs) {
+            for (const r of await fetchEnvelope(tag_id, widthMs, closedStartMs, openStartMs)) {
+              if (isDelta) deltaItems.push(toItem(r, `${tag_id}:${r.bucket}:${r.extreme}`));
+              else envelopeRows.push(r);
             }
           }
 
-          for (const r of await fetchLatestRows(tagIdsForQuota)) {
-            deltaItems.push(useSystemMetricsTable
-              ? {
-                  ts: r.ts, conn_id: 'System', tag_id: r.tag_id,
-                  v: r.v_num != null ? Number(r.v_num) : null, q: 192, src_ts: null,
-                  bucket_id: `${r.tag_id}:last`,
-                }
-              : {
-                  ts: r.ts, conn_id: r.connection_id, tag_id: r.tag_id,
-                  v: r.v_json != null ? r.v_json : (r.v_num != null ? Number(r.v_num) : (r.v_text != null ? r.v_text : null)),
-                  q: r.q, src_ts: null,
-                  bucket_id: `${r.tag_id}:last`,
-                });
+          const rawStartMs = Math.max(fromMs, openStartMs, isDelta ? sinceMs - RAW_OVERLAP_MS : 0);
+          const rawRows = await fetchRawTail(tag_id, rawStartMs);
+          if (rawRows.length) tagsWithRaw.add(tag_id);
+          for (const r of rawRows) {
+            if (isDelta) deltaItems.push(toItem(r, `${tag_id}:${openIdx}:raw:${new Date(r.ts).getTime()}`));
+            else rawTailRows.push(r);
+          }
+        }
+
+        if (isDelta) {
+          // Open bucket had no samples yet: still end the line on the true latest value.
+          const missingRaw = tagIdsForQuota.filter(t => !tagsWithRaw.has(t));
+          if (missingRaw.length) {
+            for (const r of await fetchLatestRows(missingRaw)) deltaItems.push(toItem(r, `${r.tag_id}:last`));
           }
 
           try {
-            req.log.debug({ route: 'chart_composer.points.delta', conn_id, tag_ids: tagIdsForQuota, since_ts: req.query.since_ts, from, to, rows: deltaItems.length, ms: Date.now() - deltaStarted }, 'chart_composer points (live delta)');
+            req.log.debug({ route: 'chart_composer.points.delta', conn_id, tag_ids: tagIdsForQuota, since_ts: req.query.since_ts, from, to, rows: deltaItems.length, ms: Date.now() - gridStarted }, 'chart_composer points (live delta)');
           } catch {}
 
           return {
@@ -567,121 +601,8 @@ export async function chartComposerRoutes(app) {
           };
         }
 
-        // Build quotas arrays
-        const quotaTagIds = quotas.map(q => q.tag_id);
-        const quotaValues = quotas.map(q => q.quota);
-        
-        // Build UNION ALL query for each tag to optimize min/max envelope extraction
-        const envelopeQueries = [];
-        
-        for (let i = 0; i < quotas.length; i++) {
-          const { tag_id, quota } = quotas[i];
-          const bucketsPerTag = Math.max(Math.floor(quota / 2), 1);
-          
-          // Build WHERE clause with correct parameter positions for this envelope query
-          // Since we're using literal tag_id, we need to rebuild the WHERE with sequential params
-          const envelopeWhere = [];
-          let paramIdx = 1;
-          if (!useSystemMetricsTable && conn_id) {
-            envelopeWhere.push(`connection_id = $${paramIdx++}`);
-          }
-          envelopeWhere.push(`tv.tag_id = ${tag_id}`); // Literal tag_id
-          let fromParamIdx = null, toParamIdx = null;
-          if (from) { fromParamIdx = paramIdx++; envelopeWhere.push(`ts >= $${fromParamIdx}`); }
-          if (to)   { toParamIdx   = paramIdx++; envelopeWhere.push(`ts <= $${toParamIdx}`); }
-
-          // Use time-based width_bucket() when both boundaries are known so that bucket
-          // assignment is stable across sliding-window refreshes (fixes spike flickering).
-          // Each spike always falls in the same time slice regardless of row count changes.
-          // Fall back to ntile() only when time boundaries are unavailable.
-          const bucketExpr = (fromParamIdx != null && toParamIdx != null)
-            ? `LEAST(width_bucket(EXTRACT(EPOCH FROM tv.ts)::numeric, EXTRACT(EPOCH FROM $${fromParamIdx}::timestamptz)::numeric, EXTRACT(EPOCH FROM $${toParamIdx}::timestamptz)::numeric, ${bucketsPerTag}), ${bucketsPerTag})`
-            : `ntile(${bucketsPerTag}) OVER (ORDER BY tv.ts ASC)`;
-
-          if (useSystemMetricsTable) {
-            envelopeQueries.push(`
-              (WITH tag_data AS (
-                SELECT tv.ts, tv.tag_id, tv.v_num,
-                       ${bucketExpr} AS bucket
-                FROM ${tableName} tv
-                WHERE ${envelopeWhere.join(' AND ')}
-                  AND tv.v_num IS NOT NULL
-              ),
-              min_max AS (
-                SELECT DISTINCT ON (bucket, extreme)
-                  ts, tag_id, v_num, extreme
-                FROM (
-                  SELECT ts, tag_id, v_num, bucket, 'min' AS extreme,
-                         ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num ASC) AS rk
-                  FROM tag_data
-                  UNION ALL
-                  SELECT ts, tag_id, v_num, bucket, 'max' AS extreme,
-                         ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num DESC) AS rk
-                  FROM tag_data
-                ) sub
-                WHERE rk = 1
-                ORDER BY bucket, extreme, ts
-              )
-              SELECT DISTINCT ts, tag_id, v_num
-              FROM min_max
-              ORDER BY ts ASC
-              LIMIT ${quota})
-            `);
-          } else {
-            envelopeQueries.push(`
-              (WITH tag_data AS (
-                SELECT tv.ts, tv.connection_id, tv.tag_id, tv.quality AS q,
-                       tv.v_num, tv.v_text, tv.v_json,
-                       ${bucketExpr} AS bucket
-                FROM ${tableName} tv
-                WHERE ${envelopeWhere.join(' AND ')}
-              ),
-              min_max AS (
-                SELECT DISTINCT ON (bucket, extreme)
-                  ts, connection_id, tag_id, q, v_num, v_text, v_json, extreme
-                FROM (
-                  SELECT ts, connection_id, tag_id, q, v_num, v_text, v_json, bucket,
-                         'min' AS extreme,
-                         ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num ASC NULLS LAST) AS rk
-                  FROM tag_data
-                  WHERE v_num IS NOT NULL
-                  UNION ALL
-                  SELECT ts, connection_id, tag_id, q, v_num, v_text, v_json, bucket,
-                         'max' AS extreme,
-                         ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY v_num DESC NULLS LAST) AS rk
-                  FROM tag_data
-                  WHERE v_num IS NOT NULL
-                ) sub
-                WHERE rk = 1
-                ORDER BY bucket, extreme, ts
-              )
-              SELECT DISTINCT ts, connection_id, tag_id, q, v_num, v_text, v_json
-              FROM min_max
-              ORDER BY ts ASC
-              LIMIT ${quota})
-            `);
-          }
-        }
-        
-        // For a single tag, the envelope query is already wrapped in parens with its own
-        // ORDER BY + LIMIT. Appending an outer ORDER BY creates "multiple ORDER BY clauses"
-        // in PostgreSQL. Strip the outer parens so it becomes a plain CTE query.
-        // For 2+ tags joined with UNION ALL, each member's ORDER BY is scoped to its
-        // parenthesized select, so the outer ORDER BY is valid.
-        const q = envelopeQueries.length === 1
-          ? envelopeQueries[0].trim().replace(/^\(/, '').replace(/\)$/, '')
-          : envelopeQueries.join(' UNION ALL ') + ' ORDER BY tag_id ASC, ts ASC';
-        
-        // Build adjusted params: envelope queries use literal tag_ids, so we only need connection_id, from, to
-        // Original params array: [connection_id?, tag_ids_array, from, to]
-        const adjustedParams = [];
-        if (!useSystemMetricsTable && conn_id) {
-          adjustedParams.push(conn_id); // $1
-        }
-        if (from) adjustedParams.push(from); // $2 or $1 if no conn_id
-        if (to) adjustedParams.push(to);     // $3 or $2 if no conn_id
-        
-        const { rows } = await db.query(q, adjustedParams);
+        // Envelope rows only: the raw tail must not count toward the per-tag quota limit hit.
+        const rows = envelopeRows;
         
         // Count actual points returned per tag
         const pointsPerTag = {};
@@ -707,21 +628,26 @@ export async function chartComposerRoutes(app) {
           limitHit = tagLimitHits.length > 0;
         } catch {}
 
-        // Append each tag's latest sample unless the envelope already ends on it.
+        // Merge the raw open-bucket tail, then end each tag on its true latest sample if the
+        // open bucket was empty. A min row and max row can be the same sample, so dedupe by tag+ts.
+        const seen = new Set();
+        const merged = [];
         const lastTsByTag = new Map();
-        for (const r of rows) {
+        for (const r of rows.concat(rawTailRows)) {
           const t = new Date(r.ts).getTime();
+          const key = `${r.tag_id}|${t}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(r);
           if (!(lastTsByTag.get(r.tag_id) >= t)) lastTsByTag.set(r.tag_id, t);
         }
-        let appended = false;
-        for (const r of await fetchLatestRows(tagIdsForQuota)) {
+        for (const r of await fetchLatestRows(tagIdsForQuota.filter(t => !tagsWithRaw.has(t)))) {
           if (lastTsByTag.get(r.tag_id) >= new Date(r.ts).getTime()) continue;
-          rows.push(r);
-          appended = true;
+          merged.push(r);
         }
-        if (appended) rows.sort((a, b) => (a.tag_id - b.tag_id) || (new Date(a.ts) - new Date(b.ts)));
+        merged.sort((a, b) => (a.tag_id - b.tag_id) || (new Date(a.ts) - new Date(b.ts)));
 
-        const items = rows.map(r => useSystemMetricsTable
+        const items = merged.map(r => useSystemMetricsTable
           ? {
               ts: r.ts,
               conn_id: 'System',
