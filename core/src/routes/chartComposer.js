@@ -564,7 +564,12 @@ export async function chartComposerRoutes(app) {
           // whole closed window, so the first live tick and a manual query take the same path.
           const closedStartMs = Math.max(fromMs, Math.floor(sinceMs / widthMs) * widthMs);
           if (closedStartMs < openStartMs) {
+            // Closed buckets are final, so a sample that is both the min and the max is sent once.
+            const seenTs = new Set();
             for (const r of await fetchEnvelope(tag_id, widthMs, closedStartMs, openStartMs)) {
+              const t = new Date(r.ts).getTime();
+              if (seenTs.has(t)) continue;
+              seenTs.add(t);
               if (isDelta) deltaItems.push(toItem(r, `${tag_id}:${r.bucket}:${r.extreme}`));
               else envelopeRows.push(r);
             }
