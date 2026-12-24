@@ -406,6 +406,36 @@ export async function chartComposerRoutes(app) {
           req.log.debug({ scaleFactor, adjustedQuotas: quotas, newTotal: quotas.reduce((sum, q) => sum + q.quota, 0) }, 'Quotas scaled down to fit limit');
         }
 
+        // The newest bucket's min/max rows don't include the current value, so the line's right end
+        // would jump around as extremes change. Callers append the true latest sample per tag.
+        const fetchLatestRows = async (tagIds) => {
+          try {
+            const lp = [tagIds, from, to];
+            let connFilter = '';
+            if (!useSystemMetricsTable && conn_id) { lp.push(conn_id); connFilter = `AND connection_id = $${lp.length}`; }
+            const lq = useSystemMetricsTable
+              ? `SELECT l.ts, l.tag_id, l.v_num
+                 FROM unnest($1::int[]) AS t(tag_id)
+                 CROSS JOIN LATERAL (
+                   SELECT ts, tag_id, v_num FROM ${tableName}
+                   WHERE tag_id = t.tag_id AND ts >= $2 AND ts <= $3 AND v_num IS NOT NULL
+                   ORDER BY ts DESC LIMIT 1
+                 ) l`
+              : `SELECT l.ts, l.connection_id, l.tag_id, l.q, l.v_num, l.v_text, l.v_json
+                 FROM unnest($1::int[]) AS t(tag_id)
+                 CROSS JOIN LATERAL (
+                   SELECT ts, connection_id, tag_id, quality AS q, v_num, v_text, v_json FROM ${tableName}
+                   WHERE tag_id = t.tag_id ${connFilter} AND ts >= $2 AND ts <= $3 AND v_num IS NOT NULL
+                   ORDER BY ts DESC LIMIT 1
+                 ) l`;
+            const { rows: lrows } = await db.query(lq, lp);
+            return lrows;
+          } catch (e) {
+            req.log.warn({ err: e }, 'latest-value lookup failed');
+            return [];
+          }
+        };
+
         // Live/auto-refresh delta mode (opt-in via since_ts query param).
         // Instead of recomputing the full min/max envelope over the whole window every tick,
         // only re-query the bucket(s) that could still change since the last tick: a bucket's
@@ -505,6 +535,21 @@ export async function chartComposerRoutes(app) {
                     bucket_id: `${tag_id}:${r.bucket}:${r.extreme}`,
                   });
             }
+          }
+
+          for (const r of await fetchLatestRows(tagIdsForQuota)) {
+            deltaItems.push(useSystemMetricsTable
+              ? {
+                  ts: r.ts, conn_id: 'System', tag_id: r.tag_id,
+                  v: r.v_num != null ? Number(r.v_num) : null, q: 192, src_ts: null,
+                  bucket_id: `${r.tag_id}:last`,
+                }
+              : {
+                  ts: r.ts, conn_id: r.connection_id, tag_id: r.tag_id,
+                  v: r.v_json != null ? r.v_json : (r.v_num != null ? Number(r.v_num) : (r.v_text != null ? r.v_text : null)),
+                  q: r.q, src_ts: null,
+                  bucket_id: `${r.tag_id}:last`,
+                });
           }
 
           try {
@@ -661,6 +706,20 @@ export async function chartComposerRoutes(app) {
           }
           limitHit = tagLimitHits.length > 0;
         } catch {}
+
+        // Append each tag's latest sample unless the envelope already ends on it.
+        const lastTsByTag = new Map();
+        for (const r of rows) {
+          const t = new Date(r.ts).getTime();
+          if (!(lastTsByTag.get(r.tag_id) >= t)) lastTsByTag.set(r.tag_id, t);
+        }
+        let appended = false;
+        for (const r of await fetchLatestRows(tagIdsForQuota)) {
+          if (lastTsByTag.get(r.tag_id) >= new Date(r.ts).getTime()) continue;
+          rows.push(r);
+          appended = true;
+        }
+        if (appended) rows.sort((a, b) => (a.tag_id - b.tag_id) || (new Date(a.ts) - new Date(b.ts)));
 
         const items = rows.map(r => useSystemMetricsTable
           ? {
