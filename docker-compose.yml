@@ -42,7 +42,7 @@ services:
       - ./logs/nats:/var/log/nats
 
   broker:
-    image: emqx/nanomq:0.22.4-full
+    image: emqx/nanomq:0.25.7-full
     restart: always
     environment:
       NANOMQ_ALLOW_ANONYMOUS: "false"
